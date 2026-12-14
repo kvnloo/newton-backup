@@ -882,6 +882,10 @@ def _make_reflect_kernels(grid):
         res = wp.vec3i(0)
         if wp.static(isinstance(grid, fem.Nanogrid)):
             ijk = local_cell + geo.env_offsets[environment]
+        elif wp.static(hasattr(grid, "origin_ijk")):
+            g = wp.cw_div(center, geo.cell_size) - wp.vec3(0.5)
+            ijk = wp.vec3i(int(wp.round(g[0])), int(wp.round(g[1])), int(wp.round(g[2]))) - geo.origin_ijk
+            res = geo.res
         else:
             g = wp.cw_div(center - geo.origin, geo.cell_size) - wp.vec3(0.5)
             ijk = wp.vec3i(int(wp.round(g[0])), int(wp.round(g[1])), int(wp.round(g[2])))
@@ -913,7 +917,13 @@ def _make_reflect_kernels(grid):
             k = index % (res[2] + 1)
             j = (index // (res[2] + 1)) % (res[1] + 1)
             i = (index // ((res[1] + 1) * (res[2] + 1))) % (res[0] + 1)
-            x = geo.origin + wp.cw_mul(wp.vec3(float(i), float(j), float(k)), geo.cell_size)
+            if wp.static(hasattr(grid, "origin_ijk")):
+                x = wp.cw_mul(
+                    wp.vec3(float(i + geo.origin_ijk[0]), float(j + geo.origin_ijk[1]), float(k + geo.origin_ijk[2])),
+                    geo.cell_size,
+                )
+            else:
+                x = geo.origin + wp.cw_mul(wp.vec3(float(i), float(j), float(k)), geo.cell_size)
         return x
 
     @fem.cache.dynamic_kernel(suffix=grid.name)

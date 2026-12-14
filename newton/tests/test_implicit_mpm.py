@@ -1222,6 +1222,69 @@ def test_multiworld_nonlinear_convergence_is_independent(test, device):
             test.assertGreater(np.linalg.norm(results[0][0]["particle_stress"]), 1.0e-4)
 
 
+def test_multiworld_dense_grid_and_mixed_compliance_are_independent(test, device):
+    """Keep world 0 bitwise invariant when world 1 spreads a dense grid or enables compliance."""
+    spacing = 1.25e-3
+    voxel_size = 2.5e-3
+    soft = (("young_modulus", 1.0e4), ("viscosity", 1.5), ("yield_stress", 0.0), ("friction", 0.0))
+
+    local = newton.ModelBuilder()
+    SolverImplicitMPM.register_custom_attributes(local)
+    local.add_particle_grid(
+        pos=wp.vec3(-3.5 * spacing, -3.5 * spacing, 0.5 * spacing),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=8,
+        dim_y=8,
+        dim_z=4,
+        cell_x=spacing,
+        cell_y=spacing,
+        cell_z=spacing,
+        mass=1000.0 * spacing**3,
+        radius_mean=0.5 * spacing,
+        jitter=0.0,
+    )
+    scene = newton.ModelBuilder()
+    SolverImplicitMPM.register_custom_attributes(scene)
+    scene.replicate(local, 2)
+    scene.add_ground_plane()
+
+    def run(soften: str | None, **config_kwargs):
+        model = scene.finalize(device=device)
+
+        def apply_soft():
+            worlds = model.particle_world.numpy()
+            for name, value in soft:
+                arr = getattr(model.mpm, name).numpy()
+                arr[worlds == 1] = value
+                getattr(model.mpm, name).assign(arr)
+
+        if soften == "before":
+            apply_soft()
+        config = SolverImplicitMPM.Config(voxel_size=voxel_size, separate_worlds=True, **config_kwargs)
+        solver = SolverImplicitMPM(model, config)
+        if soften == "after":
+            apply_soft()
+        s0, s1 = model.state(), model.state()
+        for _ in range(10):
+            solver.step(s0, s1, None, None, 2.5e-3)
+            s0, s1 = s1, s0
+        return s0.particle_q.numpy().reshape(2, -1, 3)
+
+    fixed_iter = {"tolerance": 1.0e-30, "max_iterations": 40}
+    cases = (
+        ("dense_bounds", "after", {"grid_type": "dense", **fixed_iter}),
+        ("mixed_compliance", "before", {"grid_type": "fixed", "grid_padding": 8, **fixed_iter}),
+        ("dense_and_compliance_default_tol", "before", {"grid_type": "dense"}),
+    )
+    for label, when, cfg in cases:
+        with test.subTest(case=label):
+            ref = run(None, **cfg)
+            mod = run(when, **cfg)
+            test.assertGreater(float(np.abs(ref[1] - mod[1]).max()), 1.0e-4)
+            np.testing.assert_array_equal(mod[0], ref[0])
+
+
 def _make_multiworld_fixed_outer_graph_case(device, max_active_cell_count=16):
     local_builder = _make_mpm_particle_builder(gravity=(0.0, 0.0, 0.0))
     builder = newton.ModelBuilder(up_axis=newton.Axis.Y, gravity=(0.0, 0.0, 0.0))
@@ -3728,6 +3791,12 @@ add_function_test(
     TestImplicitMPM,
     "test_multiworld_nonlinear_convergence_is_independent",
     test_multiworld_nonlinear_convergence_is_independent,
+    devices=basic_devices,
+)
+add_function_test(
+    TestImplicitMPM,
+    "test_multiworld_dense_grid_and_mixed_compliance_are_independent",
+    test_multiworld_dense_grid_and_mixed_compliance_are_independent,
     devices=basic_devices,
 )
 

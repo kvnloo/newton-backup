@@ -13,9 +13,9 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from functools import wraps
+from functools import cached_property, wraps
 from itertools import pairwise
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 import warp as wp
@@ -141,6 +141,245 @@ from .implicit_mpm_solver_kernels import (
     update_particle_strains,
     voxel_coordinates,
 )
+
+
+@wp.struct
+class _VoxelGrid3DCellArg:
+    res: wp.vec3i
+    cell_size: wp.vec3
+    origin: wp.vec3
+    origin_ijk: wp.vec3i
+
+
+@wp.struct
+class _VoxelGrid3DSideArg:
+    cell_count: int
+    axis_offsets: wp.vec3i
+    cell_arg: _VoxelGrid3DCellArg
+
+
+@wp.func
+def _project_on_box_at_origin(p: wp.vec3, size: wp.vec3):
+    """Project point ``p`` onto ``[0, size]`` and return ``(dist_sq, normalized_coords)``."""
+    clamped = wp.vec3(
+        wp.clamp(p[0], 0.0, size[0]),
+        wp.clamp(p[1], 0.0, size[1]),
+        wp.clamp(p[2], 0.0, size[2]),
+    )
+    diff = p - clamped
+    return wp.length_sq(diff), wp.cw_div(clamped, size)
+
+
+class _VoxelGrid3D(fem.Grid3D):
+    """Dense regular grid indexed by integer voxel coordinates from the world origin.
+
+    Stores an integer voxel origin ``origin_ijk`` and exact scalar ``voxel_size`` so
+    cell lookup, coordinates, and positions depend only on ``pos / voxel_size`` and the
+    global voxel index, keeping each world independent of the global bounding box.
+    """
+
+    _dynamic_attribute_constructors: ClassVar = {}
+    compute_cell_bounds = None
+
+    def __init__(
+        self,
+        res: wp.vec3i,
+        origin_ijk: wp.vec3i,
+        voxel_size: float,
+        env_count: int = 1,
+    ):
+        self._voxel_size = float(voxel_size)
+        self.origin_ijk = wp.vec3i(origin_ijk)
+        bounds_lo = wp.vec3(
+            self.origin_ijk[0] * self._voxel_size,
+            self.origin_ijk[1] * self._voxel_size,
+            self.origin_ijk[2] * self._voxel_size,
+        )
+        bounds_hi = wp.vec3(
+            (self.origin_ijk[0] + res[0]) * self._voxel_size,
+            (self.origin_ijk[1] + res[1]) * self._voxel_size,
+            (self.origin_ijk[2] + res[2]) * self._voxel_size,
+        )
+        super().__init__(res=res, bounds_lo=bounds_lo, bounds_hi=bounds_hi, env_count=env_count)
+        self.CellArg = _VoxelGrid3DCellArg
+        self.SideArg = _VoxelGrid3DSideArg
+        self.SideIndexArg = _VoxelGrid3DSideArg
+
+    @cached_property
+    def cell_size(self):
+        return wp.vec3(self._voxel_size, self._voxel_size, self._voxel_size)
+
+    def fill_cell_arg(self, args, device):
+        args.res = self.res
+        args.origin = self.bounds_lo
+        args.cell_size = self.cell_size
+        args.origin_ijk = self.origin_ijk
+
+    @wp.func
+    def cell_position(args: Any, s: Any):
+        cell = fem.Grid3D.get_cell(args.res, fem.Grid3D.local_cell_index(args.res, s.element_index)) + args.origin_ijk
+        return wp.vec3(
+            (float(cell[0]) + s.element_coords[0]) * args.cell_size[0],
+            (float(cell[1]) + s.element_coords[1]) * args.cell_size[1],
+            (float(cell[2]) + s.element_coords[2]) * args.cell_size[2],
+        )
+
+    @wp.func
+    def cell_coordinates(args: Any, cell_index: int, pos: Any):
+        uvw = wp.cw_div(pos, args.cell_size)
+        ijk = fem.Grid3D.get_cell(args.res, fem.Grid3D.local_cell_index(args.res, cell_index)) + args.origin_ijk
+        return uvw - wp.vec3(float(ijk[0]), float(ijk[1]), float(ijk[2]))
+
+    @wp.func
+    def cell_closest_point(args: Any, cell_index: int, pos: Any):
+        ijk = fem.Grid3D.get_cell(args.res, fem.Grid3D.local_cell_index(args.res, cell_index)) + args.origin_ijk
+        ijk_world = wp.cw_mul(wp.vec3(float(ijk[0]), float(ijk[1]), float(ijk[2])), args.cell_size)
+        dist_sq, coords = _project_on_box_at_origin(pos - ijk_world, args.cell_size)
+        return coords, dist_sq
+
+    @wp.func
+    def side_position(args: Any, s: Any):
+        side = fem.Grid3D._get_side(args, s.element_index)
+        coord0 = wp.where(side.origin[0] == 0, 1.0 - s.element_coords[0], s.element_coords[0])
+        local_pos = wp.vec3(
+            float(side.origin[0]),
+            float(side.origin[1]) + coord0,
+            float(side.origin[2]) + s.element_coords[1],
+        )
+        global_pos = fem.Grid3D._local_to_world(side.axis, local_pos) + wp.vec3(
+            float(args.cell_arg.origin_ijk[0]),
+            float(args.cell_arg.origin_ijk[1]),
+            float(args.cell_arg.origin_ijk[2]),
+        )
+        return wp.cw_mul(global_pos, args.cell_arg.cell_size)
+
+    @wp.func
+    def side_coordinates(args: Any, side_index: int, pos: Any):
+        cell_arg = args.cell_arg
+        side = fem.Grid3D._get_side(args, side_index)
+        global_pos = wp.cw_div(pos, cell_arg.cell_size)
+        side_global = fem.Grid3D._local_to_world(side.axis, side.origin) + cell_arg.origin_ijk
+        pos_loc = fem.Grid3D._world_to_local(
+            side.axis,
+            global_pos - wp.vec3(float(side_global[0]), float(side_global[1]), float(side_global[2])),
+        )
+        coord0 = wp.where(side.origin[0] == 0, 1.0 - pos_loc[1], pos_loc[1])
+        return fem.Coords(coord0, pos_loc[2], 0.0)
+
+    @wp.func
+    def side_inverse_deformation_gradient(args: Any, s: Any):
+        F = fem.Grid3D.side_deformation_gradient(args, s)
+        Ft = wp.transpose(F)
+        return wp.inverse(Ft * F) * Ft
+
+    def make_filtered_cell_lookup(self, filter_func: wp.Function = None):
+        suffix = f"{self.name}{filter_func.key if filter_func is not None else ''}"
+        CoordsType = self.coords_type
+
+        @fem.cache.dynamic_func(suffix=(suffix, "env"))
+        def cell_lookup_env(
+            args: _VoxelGrid3DCellArg,
+            pos: wp.vec3,
+            max_dist: float,
+            filter_data: Any,
+            filter_target: Any,
+            env_index: int,
+        ):
+            cell_size = args.cell_size
+            res = args.res
+            origin_ijk = args.origin_ijk
+            cell_offset = env_index * fem.Grid3D.cell_count_per_environment(res)
+
+            global_pos = wp.cw_div(pos, cell_size)
+            global_ijk = wp.vec3i(
+                int(wp.floor(global_pos[0])),
+                int(wp.floor(global_pos[1])),
+                int(wp.floor(global_pos[2])),
+            )
+            local_ijk = global_ijk - origin_ijk
+            x_cell = wp.clamp(local_ijk[0], 0, res[0] - 1)
+            y_cell = wp.clamp(local_ijk[1], 0, res[1] - 1)
+            z_cell = wp.clamp(local_ijk[2], 0, res[2] - 1)
+
+            clamped_global = wp.vec3i(x_cell, y_cell, z_cell) + origin_ijk
+            coords = CoordsType(
+                wp.clamp(global_pos[0] - float(clamped_global[0]), 0.0, 1.0),
+                wp.clamp(global_pos[1] - float(clamped_global[1]), 0.0, 1.0),
+                wp.clamp(global_pos[2] - float(clamped_global[2]), 0.0, 1.0),
+            )
+            cell_index = cell_offset + fem.Grid3D.cell_index(res, fem.Grid3D.Cell(x_cell, y_cell, z_cell))
+
+            if wp.static(filter_func is None):
+                return fem.make_free_sample(cell_index, coords)
+            else:
+                if filter_func(filter_data, cell_index) == filter_target:
+                    return fem.make_free_sample(cell_index, coords)
+
+                offset = float(0.5)
+                min_cell_size = wp.min(cell_size)
+                max_offset = wp.ceil(max_dist / min_cell_size)
+                scales = wp.cw_div(wp.vec3(min_cell_size), cell_size)
+
+                x = wp.clamp(global_pos[0] - float(origin_ijk[0]), 0.0, float(res[0]))
+                y = wp.clamp(global_pos[1] - float(origin_ijk[1]), 0.0, float(res[1]))
+                z = wp.clamp(global_pos[2] - float(origin_ijk[2]), 0.0, float(res[2]))
+
+                closest_cell = int(fem.NULL_ELEMENT_INDEX)
+                closest_coords = CoordsType()
+
+                while closest_cell == fem.NULL_ELEMENT_INDEX:
+                    i_min = wp.max(0, int(wp.floor(x - offset * scales[0])))
+                    i_max = wp.min(res[0], int(wp.floor(x + offset * scales[0])) + 1)
+                    j_min = wp.max(0, int(wp.floor(y - offset * scales[1])))
+                    j_max = wp.min(res[1], int(wp.floor(y + offset * scales[1])) + 1)
+                    k_min = wp.max(0, int(wp.floor(z - offset * scales[2])))
+                    k_max = wp.min(res[2], int(wp.floor(z + offset * scales[2])) + 1)
+
+                    closest_dist = min_cell_size * min_cell_size * (offset * offset)
+
+                    for i in range(i_min, i_max):
+                        for j in range(j_min, j_max):
+                            for k in range(k_min, k_max):
+                                ijk = fem.Grid3D.Cell(i, j, k)
+                                candidate = cell_offset + fem.Grid3D.cell_index(res, ijk)
+                                if filter_func(filter_data, candidate) == filter_target:
+                                    g_ijk = ijk + origin_ijk
+                                    rel_pos = wp.cw_mul(
+                                        global_pos - wp.vec3(float(g_ijk[0]), float(g_ijk[1]), float(g_ijk[2])),
+                                        cell_size,
+                                    )
+                                    dist, proj_coords = _project_on_box_at_origin(rel_pos, cell_size)
+                                    if dist <= closest_dist:
+                                        closest_dist = dist
+                                        closest_coords = proj_coords
+                                        closest_cell = candidate
+
+                    if offset >= max_offset:
+                        break
+                    offset = wp.min(3.0 * offset, max_offset)
+
+                return fem.make_free_sample(closest_cell, closest_coords)
+
+        if self.environment_count() <= 1:
+
+            @fem.cache.dynamic_func(suffix=suffix, allow_overloads=True)
+            def cell_lookup(
+                args: _VoxelGrid3DCellArg, pos: wp.vec3, max_dist: Any, filter_data: Any, filter_target: Any
+            ):
+                return cell_lookup_env(args, pos, float(max_dist), filter_data, filter_target, 0)
+
+        @fem.cache.dynamic_func(suffix=suffix, allow_overloads=True)
+        def cell_lookup(
+            args: _VoxelGrid3DCellArg,
+            pos: wp.vec3,
+            max_dist: Any,
+            filter_data: Any,
+            filter_target: Any,
+            env_index: int,
+        ):
+            return cell_lookup_env(args, pos, float(max_dist), filter_data, filter_target, env_index)
+
+        return cell_lookup
 
 
 def _as_2d_array(array, shape, dtype):
@@ -3381,14 +3620,14 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 else:
                     bbox_min, bbox_max = np.min(positions.numpy(), axis=0), np.max(positions.numpy(), axis=0)
 
-                # Round to nearest voxel
-                grid_min = np.floor(bbox_min / voxel_size) - padding_voxels
-                grid_max = np.ceil(bbox_max / voxel_size) + padding_voxels
+                # Round to integer voxel coordinates so cell arithmetic does not depend on global bounds
+                grid_min = np.floor(bbox_min / voxel_size).astype(np.int64).reshape(3) - padding_voxels
+                grid_max = np.ceil(bbox_max / voxel_size).astype(np.int64).reshape(3) + padding_voxels
 
-                grid = fem.Grid3D(
-                    bounds_lo=wp.vec3(grid_min * voxel_size),
-                    bounds_hi=wp.vec3(grid_max * voxel_size),
-                    res=wp.vec3i((grid_max - grid_min).astype(int)),
+                grid = _VoxelGrid3D(
+                    res=wp.vec3i(*(int(v) for v in (grid_max - grid_min))),
+                    origin_ijk=wp.vec3i(*(int(v) for v in grid_min)),
+                    voxel_size=voxel_size,
                     env_count=self._environment_count,
                 )
 
@@ -5454,11 +5693,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 voxel_envs = grid.cell_env
                 env_offsets = grid.env_offsets
                 res = wp.vec3i(0)
+                origin_ijk = wp.vec3i(0)
             else:
                 voxels = None
                 voxel_envs = None
                 env_offsets = None
                 res = grid.res
+                origin_ijk = getattr(grid, "origin_ijk", wp.vec3i(0))
 
             colored_element_count = space_partition.geo_partition.cell_count()
             partition_arg = space_partition.geo_partition.cell_arg_value(device=scratch.color_indices.device)
@@ -5475,6 +5716,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     voxel_envs,
                     env_offsets,
                     res,
+                    origin_ijk,
                     colors,
                     color_indices,
                 ],
@@ -5490,9 +5732,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 node_env_offsets = getattr(space_partition, "env_offsets", None)
                 env_offsets = grid.env_offsets
                 res = wp.vec3i(0)
+                origin_ijk = wp.vec3i(0)
             else:
                 voxels = None
                 res = grid.res + wp.vec3i(1)
+                origin_ijk = getattr(grid, "origin_ijk", wp.vec3i(0))
 
             colored_element_count = space_partition.node_count()
             space_node_indices = space_partition.space_node_indices()
@@ -5509,6 +5753,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     node_env_offsets,
                     env_offsets,
                     res,
+                    origin_ijk,
                     colors,
                     color_indices,
                 ],

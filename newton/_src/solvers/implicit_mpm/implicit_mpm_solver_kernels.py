@@ -240,7 +240,9 @@ def get_elastic_parameters(
 def extract_elastic_parameters(
     params_vec: wp.vec3,
 ):
-    compliance = 1.0 / params_vec[0]
+    compliance = float(0.0)
+    if params_vec[0] > 0.0 and params_vec[0] < INFINITY:
+        compliance = 1.0 / params_vec[0]
     poisson = params_vec[1]
     damping = params_vec[2]
     return compliance, poisson, damping
@@ -588,7 +590,9 @@ def strain_rhs(
     if ~particle_flags[s.qp_index] & newton.ParticleFlags.ACTIVE:
         return 0.0
 
-    _compliance, _poisson, damping = extract_elastic_parameters(elastic_parameters(s))
+    compliance, _poisson, damping = extract_elastic_parameters(elastic_parameters(s))
+    if compliance <= EPSILON:
+        return 0.0
     alpha = 1.0 / (1.0 + damping / dt)
 
     F_prev = elastic_strains[s.qp_index]
@@ -625,6 +629,8 @@ def compliance_form(
     F = elastic_strains[s.qp_index]
 
     compliance, poisson, damping = extract_elastic_parameters(elastic_parameters(s))
+    if compliance <= EPSILON:
+        return 0.0
     gamma = compliance / (1.0 + damping / dt)
 
     U, xi, V = wp.svd3(F)
@@ -1324,6 +1330,7 @@ def node_color(
     node_env_offsets: wp.array[int],
     env_offsets: wp.array[wp.vec3i],
     res: wp.vec3i,
+    origin_ijk: wp.vec3i,
     colors: wp.array[int],
     color_indices: wp.array[int],
 ):
@@ -1341,7 +1348,7 @@ def node_color(
             # Color environment-local coordinates so every environment sweeps its nodes in the same order.
             c -= env_offsets[wp.lower_bound(node_env_offsets, nid + 1) - 1]
     else:
-        c = fem.Grid3D.get_cell(res, vid)
+        c = fem.Grid3D.get_cell(res, fem.Grid3D.local_cell_index(res, vid)) + origin_ijk
 
     colors[nid] = (
         positive_modn(c[0], stencil_size) * stencil_size * stencil_size
@@ -1360,6 +1367,7 @@ def make_cell_color_kernel(geo_partition: fem.GeometryPartition):
         voxel_envs: wp.array[int],
         env_offsets: wp.array[wp.vec3i],
         res: wp.vec3i,
+        origin_ijk: wp.vec3i,
         colors: wp.array[int],
         color_indices: wp.array[int],
     ):
@@ -1375,7 +1383,7 @@ def make_cell_color_kernel(geo_partition: fem.GeometryPartition):
             # Color environment-local coordinates so every environment sweeps its cells in the same order.
             c = voxels[cell] - env_offsets[voxel_envs[cell]]
         else:
-            c = fem.Grid3D.get_cell(res, cell)
+            c = fem.Grid3D.get_cell(res, fem.Grid3D.local_cell_index(res, cell)) + origin_ijk
 
         colors[pid] = (
             positive_modn(c[0], stencil_size) * stencil_size * stencil_size
