@@ -768,8 +768,7 @@ def _resolve_mesh_inertia(prim: Usd.Prim, resolver: SchemaResolverManager, *, ve
     """
     from ..utils.import_mjcf import _MESH_INERTIA_MODES  # noqa: PLC0415
 
-    mass_model_resolved = False
-    for idx, r in enumerate(resolver.resolvers):
+    for r in resolver.resolvers:
         mode = r.get_value(prim, PrimType.SHAPE, "mesh_inertia")
         if mode is not None:
             resolver._collect_on_first_use(r, prim)
@@ -780,16 +779,12 @@ def _resolve_mesh_inertia(prim: Usd.Prim, resolver: SchemaResolverManager, *, ve
                 )
             hullvert = int(resolver.get_value(prim, PrimType.SHAPE, "max_hull_vertices", default=-1, verbose=verbose))
             return mode, max(hullvert, 0)
-        if not mass_model_resolved:
-            mass_model = r.get_value(prim, PrimType.SHAPE, "mass_model")
-            if mass_model is not None:
-                mass_model_resolved = True
-                if mass_model == "shell" or any(
-                    later.get_value(prim, PrimType.SHAPE, "mesh_inertia") is not None
-                    for later in resolver.resolvers[idx + 1 :]
-                ):
-                    resolver._collect_on_first_use(r, prim)
-                    return None, 0
+        mass_model = r.get_value(prim, PrimType.SHAPE, "mass_model")
+        if mass_model is not None:
+            resolver._collect_on_first_use(r, prim)
+            if mass_model == "shell":
+                return None, 0
+            break
 
     # MuJoCo's USD decoder infers the mode for meshes carrying any of these schemas.
     if (

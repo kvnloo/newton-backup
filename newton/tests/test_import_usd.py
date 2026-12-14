@@ -16179,6 +16179,28 @@ class TestUsdMjcMeshInertia(unittest.TestCase):
                 )
 
     @requires("pxr.Usd", "scipy", *MUJOCO_MODULES)
+    def test_mjc_mesh_inertia_with_complete_body_mass(self):
+        """Keep the authored body mass properties without computing the collider hull."""
+        from pxr import Gf, UsdPhysics
+
+        from newton._src.utils import import_mjcf  # noqa: PLC0415
+
+        stage = self._build_usd_mesh_stage(self.VERTICES, self.FACES, approximation="convexHull", body_mass=5.0)
+        mass_api = UsdPhysics.MassAPI(stage.GetPrimAtPath("/Body"))
+        mass_api.CreateCenterOfMassAttr().Set(Gf.Vec3f(0.25, 0.5, 0.75))
+        mass_api.CreateDiagonalInertiaAttr().Set(Gf.Vec3f(2.0, 3.0, 4.0))
+
+        with mock.patch.object(
+            import_mjcf, "_mesh_mass_properties", wraps=import_mjcf._mesh_mass_properties
+        ) as inertia:
+            builder = self._import_stage(stage)
+
+        self.assertAlmostEqual(builder.body_mass[0], 5.0)
+        np.testing.assert_allclose(builder.body_com[0], [0.25, 0.5, 0.75])
+        np.testing.assert_allclose(np.array(builder.body_inertia[0]).reshape(3, 3), np.diag([2.0, 3.0, 4.0]))
+        inertia.assert_not_called()
+
+    @requires("pxr.Usd", "scipy", *MUJOCO_MODULES)
     def test_mjc_mesh_inertia_instancing_and_cache(self):
         """Instance proxies sharing a prototype support distinct scales while caching equal scales."""
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics

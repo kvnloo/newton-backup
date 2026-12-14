@@ -431,6 +431,10 @@ def _parse_colliders(
                         and collider_properties.mesh_inertia is not None
                         and collider_is_enabled
                         and body_id >= 0
+                        and (
+                            body_path in mass_properties.bodies_requiring_mass_properties_fallback
+                            or not UsdPhysics.MassAPI(stage.GetPrimAtPath(body_path))
+                        )
                     )
                     else None
                 )

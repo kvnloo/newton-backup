@@ -1830,6 +1830,13 @@ class TestSchemaResolver(unittest.TestCase):
                 uniform bool mjc:shellinertia = 1
                 uniform token physics:approximation = "convexHull"
             }
+            def Mesh "SolidOverridesInertiaMesh" (
+                prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "MjcMeshCollisionAPI"]
+            ) {
+                uniform token newton:massModel = "solid"
+                uniform token mjc:inertia = "legacy"
+                uniform token physics:approximation = "convexHull"
+            }
         }
         """
         stage = Usd.Stage.CreateInMemory()
@@ -1843,6 +1850,7 @@ class TestSchemaResolver(unittest.TestCase):
         mjc_shellinertia = stage.GetPrimAtPath("/World/MjcShellInertiaMesh")
         conflict = stage.GetPrimAtPath("/World/ConflictMesh")
         solid_overrides_shell = stage.GetPrimAtPath("/World/SolidOverridesShellMesh")
+        solid_overrides_inertia = stage.GetPrimAtPath("/World/SolidOverridesInertiaMesh")
 
         resolver_mjc = SchemaResolverManager([SchemaResolverMjc(), SchemaResolverNewton()])
         self.assertIsNone(resolver_mjc.get_value(plain, PrimType.SHAPE, "mesh_inertia"))
@@ -1856,6 +1864,7 @@ class TestSchemaResolver(unittest.TestCase):
         self.assertEqual(_resolve_mesh_inertia(mjc_shellinertia, resolver_mjc, verbose=False), (None, 0))
         self.assertEqual(_resolve_mesh_inertia(conflict, resolver_mjc, verbose=False), ("convex", 12))
         self.assertEqual(_resolve_mesh_inertia(solid_overrides_shell, resolver_mjc, verbose=False), (None, 0))
+        self.assertEqual(_resolve_mesh_inertia(solid_overrides_inertia, resolver_mjc, verbose=False), ("legacy", 0))
 
         resolver_newton = SchemaResolverManager([SchemaResolverNewton(), SchemaResolverMjc()])
         self.assertEqual(_resolve_mesh_inertia(mjc_default, resolver_newton, verbose=False), ("exact", 0))
@@ -1863,6 +1872,7 @@ class TestSchemaResolver(unittest.TestCase):
         self.assertEqual(_resolve_mesh_inertia(mjc_shellinertia, resolver_newton, verbose=False), (None, 0))
         self.assertEqual(_resolve_mesh_inertia(conflict, resolver_newton, verbose=False), (None, 0))
         self.assertEqual(_resolve_mesh_inertia(solid_overrides_shell, resolver_newton, verbose=False), ("convex", 0))
+        self.assertEqual(_resolve_mesh_inertia(solid_overrides_inertia, resolver_newton, verbose=False), ("convex", 0))
 
     def test_contact_response_attrs(self):
         """Test ke/kd/kf/ka resolution on materials via PrimType.MATERIAL."""
