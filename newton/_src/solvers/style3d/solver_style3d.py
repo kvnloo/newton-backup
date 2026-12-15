@@ -818,7 +818,7 @@ class SolverStyle3D(SolverBase):
                     dt,
                     x_prev=affine_prev,
                     control=control,
-                    joint_qd=state_in.joint_qd,
+                    body_qd=state_in.body_qd,
                     rho_scale=rho_scale,
                 )
 
@@ -887,7 +887,7 @@ class SolverStyle3D(SolverBase):
                     dt,
                     x_prev=affine_prev,
                     control=control,
-                    joint_qd=state_in.joint_qd,
+                    body_qd=state_in.body_qd,
                     rho_scale=rho_scale,
                     assemble=False,
                 )
