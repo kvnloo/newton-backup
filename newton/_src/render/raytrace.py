@@ -31,7 +31,10 @@ class ClosestHit:
     bary_v: wp.float32
     # Mesh face index, or particle index for particle hits.
     face_idx: wp.int32
-    color: wp.vec3f
+    gaussian_color: wp.vec3f
+    gaussian_transmittance: wp.float32
+    gaussian_distance: wp.float32
+    gaussian_shape_index: wp.uint32
 
 
 @wp.func
@@ -125,15 +128,15 @@ def create_closest_hit_function(
         camera_forward: wp.vec3f,
     ) -> ClosestHit:
         if bvh_shapes_size:
+            gaussians_hit = wp.vector(length=wp.static(state.num_gaussian_shapes), dtype=wp.uint32)
+            num_gaussians_hit = wp.int32(0)
+
             # int() makes the bound dynamic in Warp, preventing loop unrolling
             # that duplicates BVH traversal state and increases register pressure.
             for i in range(int(wp.static(2 if config.enable_global_world else 1))):
                 group_root = get_group_roots(bvh_shapes_group_roots, world_index, i)
                 if group_root < 0:
                     continue
-
-                gaussians_hit = wp.vector(length=wp.static(state.num_gaussians), dtype=wp.uint32)
-                num_gaussians_hit = wp.int32(0)
 
                 query = wp.bvh_query_ray(bvh_shapes_id, ray_origin_world, ray_dir_world, group_root)
                 shape_index = wp.int32(0)
@@ -176,7 +179,7 @@ def create_closest_hit_function(
                                     closest_hit.distance,
                                 )
                         elif shape_type == GeoType.GAUSSIAN:
-                            if num_gaussians_hit < wp.static(state.num_gaussians):
+                            if num_gaussians_hit < wp.static(state.num_gaussian_shapes):
                                 gaussians_hit[num_gaussians_hit] = si
                                 num_gaussians_hit += 1
                         elif wp.static(with_normal):
@@ -206,31 +209,26 @@ def create_closest_hit_function(
                                 closest_hit.bary_u = hit_u
                                 closest_hit.bary_v = hit_v
                                 closest_hit.face_idx = hit_face_id
-                                closest_hit.color = wp.vec3f(0.0)
 
-                # Gaussians are shaded after the traversal: nested Warp BVH queries share
-                # stack data, and this also skips Gaussians hidden behind other shapes.
-                if num_gaussians_hit > 0:
-                    for gi in range(num_gaussians_hit):
-                        si = gaussians_hit[gi]
-
-                        gaussian_id = int(shape_source_ptr[si])
-                        hit_distance, hit_normal, hit_color = shade_gaussians(
-                            shape_transforms[si],
-                            shape_sizes[si],
-                            ray_origin_world,
-                            ray_dir_world,
-                            camera_forward,
-                            gaussians_data[gaussian_id],
-                            closest_hit.distance,
-                        )
-
-                        if hit_distance >= 0.0 and hit_distance < closest_hit.distance:
-                            closest_hit.distance = hit_distance
-                            closest_hit.shape_index = si
-                            if wp.static(with_normal):
-                                closest_hit.normal = hit_normal
-                                closest_hit.color = hit_color
+            # Gaussians are shaded after the traversal: nested Warp BVH queries share
+            # stack data, and this also skips Gaussians hidden behind other shapes.
+            if wp.static(state.num_gaussian_shapes > 0):
+                color, transmittance, distance, shape = shade_gaussians(
+                    gaussians_hit,
+                    num_gaussians_hit,
+                    shape_transforms,
+                    shape_sizes,
+                    shape_source_ptr,
+                    gaussians_data,
+                    ray_origin_world,
+                    ray_dir_world,
+                    camera_forward,
+                    closest_hit.distance,
+                )
+                closest_hit.gaussian_color = color
+                closest_hit.gaussian_transmittance = transmittance
+                closest_hit.gaussian_distance = distance
+                closest_hit.gaussian_shape_index = shape
 
         return closest_hit
 
@@ -360,11 +358,26 @@ def create_closest_hit_function(
         closest_hit = ClosestHit()
         closest_hit.distance = max_distance
         closest_hit.shape_index = NO_HIT_SHAPE_ID
-        closest_hit.color = wp.vec3f(0.0)
+        closest_hit.gaussian_transmittance = wp.float32(1.0)
+        closest_hit.gaussian_distance = wp.float32(-1.0)
 
         closest_hit = closest_hit_triangle_mesh(
             closest_hit, triangle_mesh_id, triangle_mesh_group_roots, world_index, ray_origin_world, ray_dir_world
         )
+
+        if wp.static(config.enable_particles) and wp.static(state.has_particles):
+            closest_hit = closest_hit_particles(
+                closest_hit,
+                bvh_particles_size,
+                bvh_particles_id,
+                bvh_particles_group_roots,
+                world_index,
+                particles_position,
+                particles_radius,
+                topology_particle_mask,
+                ray_origin_world,
+                ray_dir_world,
+            )
 
         closest_hit = closest_hit_shape(
             closest_hit,
@@ -384,20 +397,6 @@ def create_closest_hit_function(
             ray_dir_world,
             camera_forward,
         )
-
-        if wp.static(config.enable_particles) and wp.static(state.has_particles):
-            closest_hit = closest_hit_particles(
-                closest_hit,
-                bvh_particles_size,
-                bvh_particles_id,
-                bvh_particles_group_roots,
-                world_index,
-                particles_position,
-                particles_radius,
-                topology_particle_mask,
-                ray_origin_world,
-                ray_dir_world,
-            )
 
         return closest_hit
 

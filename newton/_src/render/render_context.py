@@ -15,6 +15,7 @@ from ..geometry import GeoType, Mesh
 from ..geometry.deformable_visual import DeformableVisualMesh, DeformableVisuals, _DeformableVisualSkinBatches
 from ..sim import Model, State
 from ..utils import load_texture, normalize_texture
+from ..utils.color import ColorSpace
 from .render import create_kernel
 from .types import (
     AntiAliasing,
@@ -195,7 +196,12 @@ class RenderContext:
             )
 
         if model.gaussians_data is not None:
-            self._render_state.num_gaussians = model.gaussians_data.shape[0]
+            worlds = model.shape_world.numpy()[model.shape_type.numpy() == int(GeoType.GAUSSIAN)]
+            self._render_state.num_gaussian_shapes = int(np.bincount(worlds[worlds >= 0]).max(initial=0)) + int(
+                np.count_nonzero(worlds < 0)
+            )
+            color_spaces = model.gaussians_data.numpy()["sh_color_space"]
+            self._render_state.has_srgb_gaussians = bool(np.any(color_spaces == int(ColorSpace.SRGB)))
 
         skin_texture_ids = self._load_texture_and_mesh_data(model, load_textures, deformable_visual_meshes)
         if has_simulation_triangles or deformable_visual_meshes:
