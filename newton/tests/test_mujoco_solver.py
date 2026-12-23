@@ -18240,6 +18240,7 @@ class TestMuJoCoPositionVelocityActuator(unittest.TestCase):
         check(None, -0.2, -0.4)
 
 
+@requires(*MUJOCO_MODULES)
 class TestMJCFPGSSolverOption(unittest.TestCase):
     def test_add_mjcf_accepts_pgs_solver(self):
         xml = """<mujoco>
