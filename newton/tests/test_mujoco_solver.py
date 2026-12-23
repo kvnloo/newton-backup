@@ -18240,5 +18240,24 @@ class TestMuJoCoPositionVelocityActuator(unittest.TestCase):
         check(None, -0.2, -0.4)
 
 
+class TestMJCFPGSSolverOption(unittest.TestCase):
+    def test_add_mjcf_accepts_pgs_solver(self):
+        xml = """<mujoco>
+  <option solver="PGS"/>
+  <worldbody>
+    <body name="box" pos="0 0 1">
+      <freejoint/>
+      <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+    </body>
+  </worldbody>
+</mujoco>"""
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(xml)
+        model = builder.finalize(device="cpu")
+        self.assertEqual(int(model.mujoco.solver.numpy()[0]), 0)
+        with self.assertRaises(NotImplementedError):
+            SolverMuJoCo(model)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
